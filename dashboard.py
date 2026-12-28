@@ -26,6 +26,7 @@ from src.features.strategy_features import add_strategy_features
 from src.simulation.tyre_model import TyreDegradationModel
 from src.simulation.optimizer import PitWindowOptimizer, StrategyCandidate
 from src.llm.prompt_builder import StrategyPromptBuilder
+from src.llm.grounding import check_answer, sim_output, withheld_message
 from src.llm.reasoner import get_reasoner, LLMUnavailableError
 
 logging.basicConfig(level=logging.WARNING)
@@ -36,176 +37,144 @@ st.set_page_config(page_title="STRATUM-F1 Strategy", page_icon="🏎️", layout
 # ──────────────────────────────────────────────────────────────
 # Design tokens & helpers
 # ──────────────────────────────────────────────────────────────
-# Official-style F1 tyre colours, used across chips and charts.
+# Official F1 tyre colours — used only where compound identity carries
+# meaning (the cliff lines and the stint swatches), never as decoration.
 TYRE_COLORS = {
-    "SOFT": "#ff3b3b",
-    "MEDIUM": "#ffd23b",
-    "HARD": "#eaecef",
-    "INTERMEDIATE": "#43b02a",
-    "WET": "#1e88e5",
+    "SOFT": "#ef4136",
+    "MEDIUM": "#f3c414",
+    "HARD": "#e7e7ea",
+    "INTERMEDIATE": "#3aa655",
+    "WET": "#2f80ed",
 }
-GRID = "#232833"
-MUTED = "#9aa0ab"
+RED = "#e10600"
+GRID = "#20242b"
+MUTED = "#8b919c"
 
 APP_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Chakra+Petch:wght@600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
 
 :root{
-  --f1-red:#e10600; --bg:#0e1117; --panel:#161a22; --panel-2:#1d2230;
-  --line:#2a2f3a; --text:#f5f6f8; --muted:#9aa0ab;
+  --ink:#0e1117; --surface:#15181e; --line:#242932; --text:#e9eaec; --muted:#8b919c; --red:#e10600;
 }
-html, body, [class*="css"]{ font-family:'Inter',sans-serif; }
+html, body, [class*="css"], .stMarkdown{ font-family:'IBM Plex Sans',sans-serif; }
 
-/* trim default chrome for a cleaner canvas */
+/* trim default chrome */
 #MainMenu, footer {visibility:hidden;}
 header[data-testid="stHeader"]{background:transparent;}
-.block-container{padding-top:1.1rem; padding-bottom:3rem; max-width:1180px;}
+.block-container{padding-top:1.4rem; padding-bottom:4rem; max-width:1040px;}
 
-/* hero */
-.hero{
-  position:relative; border-radius:16px; padding:22px 26px; margin-bottom:6px;
-  background:
-     radial-gradient(1100px 140px at 0% 0%, rgba(225,6,0,.28), transparent 62%),
-     linear-gradient(135deg,#1b2030 0%, #11141c 62%);
-  border:1px solid var(--line); overflow:hidden;
-}
-.hero::before{content:""; position:absolute; left:0; top:0; bottom:0; width:6px; background:var(--f1-red);}
-.hero h1{font-family:'Chakra Petch',sans-serif; font-size:2.0rem; margin:0; letter-spacing:.5px; color:var(--text);}
-.hero p{color:var(--muted); margin:.35rem 0 0; font-size:.95rem;}
-.hero .tag{display:inline-block; margin-top:.7rem; font-size:.7rem; letter-spacing:.14em;
-  text-transform:uppercase; color:#ff6a5a; border:1px solid rgba(225,6,0,.4);
-  border-radius:999px; padding:3px 11px;}
+/* wordmark */
+.hero h1{font-weight:600; font-size:1.45rem; letter-spacing:-.01em; margin:0; color:var(--text);}
+.hero p{color:var(--muted); font-size:.95rem; line-height:1.5; margin:.4rem 0 0; max-width:60ch;}
+.hero-rule{height:1px; background:var(--line); margin-top:16px;}
 
-/* context strip */
-.context{display:flex; gap:10px; flex-wrap:wrap; margin:12px 0 2px;}
-.context .pill{font-size:.8rem; color:var(--text); background:var(--panel);
-  border:1px solid var(--line); border-radius:999px; padding:4px 12px;}
-.context .pill b{color:var(--muted); font-weight:500; margin-right:4px;}
+/* context line */
+.ctx{display:flex; flex-wrap:wrap; margin:16px 0 2px; font-size:.84rem; color:var(--muted);}
+.ctx span{padding:0 14px; border-left:1px solid var(--line);}
+.ctx span:first-child{padding-left:0; border-left:none;}
+.ctx .v{color:var(--text);}
 
-/* section titles */
-.sec{display:flex; align-items:center; gap:.55rem; margin:1.7rem 0 .35rem;
-  font-weight:700; font-size:1.08rem; color:var(--text);}
-.sec .dot{width:8px;height:8px;border-radius:50%;background:var(--f1-red);
-  box-shadow:0 0 10px rgba(225,6,0,.7);}
-.sub{color:var(--muted); font-size:.85rem; margin:0 0 .7rem;}
+/* section headers — hairline rule carries the separation */
+.sec{font-weight:600; font-size:1.05rem; color:var(--text);
+  margin:34px 0 2px; padding-top:18px; border-top:1px solid var(--line);}
+.sub{color:var(--muted); font-size:.88rem; line-height:1.5; margin:0 0 12px; max-width:72ch;}
 
-/* cards */
-.cards{display:flex; gap:14px; flex-wrap:wrap; margin:.2rem 0;}
-.card{flex:1 1 150px; background:linear-gradient(180deg,var(--panel-2),var(--panel));
-  border:1px solid var(--line); border-radius:14px; padding:14px 16px;
-  position:relative; overflow:hidden;}
-.card .lbl{font-size:.7rem; letter-spacing:.12em; text-transform:uppercase; color:var(--muted);}
-.card .val{font-family:'Chakra Petch',sans-serif; font-size:1.65rem; font-weight:700;
-  margin-top:4px; color:var(--text); line-height:1.15;}
-.card .cs{font-size:.76rem; color:var(--muted); margin-top:3px;}
-.card.accent::after{content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background:var(--f1-red);}
+/* recommendation — the one place red and scale are spent */
+.rec{background:var(--surface); border-left:2px solid var(--red);
+  padding:16px 20px; margin:6px 0 2px;}
+.rec .k{color:var(--muted); font-size:.82rem;}
+.rec .v{font-family:'IBM Plex Mono',monospace; font-weight:600; font-size:2.1rem;
+  color:var(--text); line-height:1.1; margin:.1rem 0 .55rem;}
+.rec .meta{display:flex; flex-wrap:wrap; gap:4px 28px; margin-top:.6rem;
+  font-size:.88rem; color:var(--muted);}
+.rec .meta .v2{color:var(--text); font-family:'IBM Plex Mono',monospace;}
 
-/* recommendation banner */
-.banner{background:linear-gradient(135deg, rgba(225,6,0,.17), rgba(225,6,0,.02));
-  border:1px solid rgba(225,6,0,.35); border-radius:16px; padding:18px 22px; margin:.2rem 0;}
-.banner .eyebrow{font-size:.7rem; letter-spacing:.17em; text-transform:uppercase;
-  color:#ff6a5a; font-weight:700;}
-.banner .big{font-family:'Chakra Petch',sans-serif; font-size:2.05rem; font-weight:700; margin:.05rem 0 .35rem;}
-.banner .row{display:flex; gap:22px; flex-wrap:wrap; align-items:center; margin-top:.5rem;
-  color:var(--muted); font-size:.9rem;}
-.banner .row b{color:var(--text);}
+/* compound stint swatches */
+.cmp{display:inline-flex; align-items:center; flex-wrap:wrap; gap:16px;}
+.cmp .t{display:inline-flex; align-items:center; gap:7px; font-size:.9rem; color:var(--text);}
+.cmp .t i{width:9px; height:9px; border-radius:2px; display:inline-block;}
 
-/* chips */
-.chip{display:inline-flex; align-items:center; gap:7px; font-size:.78rem; font-weight:600;
-  padding:4px 11px; border-radius:999px; border:1px solid var(--line);
-  background:var(--panel); margin-right:7px; color:var(--text);}
-.chip .d{width:9px;height:9px;border-radius:50%;}
+/* risk — a coloured word, no pill */
+.risk{font-weight:600;}
+.risk.low{color:#49b265;} .risk.med{color:#d8a60a;} .risk.high{color:var(--red);}
 
-/* badges */
-.badge{font-size:.72rem; font-weight:700; padding:4px 11px; border-radius:999px; letter-spacing:.03em;}
-.badge.low{background:rgba(67,176,42,.15); color:#6fd04f; border:1px solid rgba(67,176,42,.4);}
-.badge.med{background:rgba(255,210,59,.14); color:#ffd23b; border:1px solid rgba(255,210,59,.4);}
-.badge.high{background:rgba(225,6,0,.16); color:#ff5a54; border:1px solid rgba(225,6,0,.45);}
+/* stat row — hairline dividers, no boxes */
+.stats{display:flex; flex-wrap:wrap; margin:8px 0;}
+.stat{flex:1 1 150px; padding:2px 22px; border-left:1px solid var(--line);}
+.stat:first-child{padding-left:0; border-left:none;}
+.stat .k{color:var(--muted); font-size:.82rem;}
+.stat .v{font-family:'IBM Plex Mono',monospace; font-weight:600; font-size:1.55rem;
+  color:var(--text); margin-top:3px; line-height:1.1;}
+.stat .cs{color:var(--muted); font-size:.8rem; margin-top:3px;}
 
-/* probability bars */
-.pbar{height:7px; border-radius:999px; background:var(--line); margin-top:9px; overflow:hidden;}
-.pbar > span{display:block; height:100%; border-radius:999px;
-  background:linear-gradient(90deg,var(--f1-red),#ff7a6b);}
+/* undercut verdict — left rule encodes the call */
+.callout{padding:12px 16px; margin:4px 0; font-size:.92rem; line-height:1.55;
+  color:var(--text); background:var(--surface); border-left:2px solid var(--line);}
+.callout.go{border-left-color:#49b265;}
+.callout.hold{border-left-color:#d8a60a;}
+.callout b{font-weight:600;}
 
-/* callout (undercut) */
-.callout{border-radius:14px; padding:14px 18px; margin:.2rem 0; font-size:.92rem; line-height:1.5;
-  border:1px solid var(--line); background:var(--panel);}
-.callout.go{border-color:rgba(67,176,42,.45); background:rgba(67,176,42,.08);}
-.callout.hold{border-color:rgba(255,210,59,.35); background:rgba(255,210,59,.06);}
-.callout b{color:var(--text);}
+/* empty state */
+.empty{padding:6px 0;}
+.empty h2{font-weight:600; font-size:1.15rem; color:var(--text); margin:0 0 6px;}
+.empty p{color:var(--muted); font-size:.92rem; line-height:1.6; max-width:62ch; margin:0;}
 
 /* sidebar */
-section[data-testid="stSidebar"]{background:#0b0e14; border-right:1px solid var(--line);}
-section[data-testid="stSidebar"] .stButton>button{border-radius:10px; font-weight:700;}
+section[data-testid="stSidebar"]{background:#0b0d12; border-right:1px solid var(--line);}
 
-/* tabs & buttons */
-button[data-baseweb="tab"]{font-weight:600;}
-.stButton>button{border-radius:10px; font-weight:600;}
+/* controls */
+button[data-baseweb="tab"]{font-weight:500;}
+.stButton>button{border-radius:4px; font-weight:600;}
 </style>
 """
 
 
-def compound_chip(comp: str) -> str:
+def compound_swatch(comp: str) -> str:
     col = TYRE_COLORS.get(comp.upper(), MUTED)
-    return f'<span class="chip"><span class="d" style="background:{col}"></span>{comp}</span>'
+    return f'<span class="t"><i style="background:{col}"></i>{comp.title()}</span>'
 
 
-def risk_badge(risk: float) -> str:
+def risk_word(risk: float) -> str:
     if risk < 0.15:
-        cls, label = "low", "LOW"
+        cls, label = "low", "Low"
     elif risk < 0.30:
-        cls, label = "med", "MEDIUM"
+        cls, label = "med", "Medium"
     else:
-        cls, label = "high", "HIGH"
-    return f'<span class="badge {cls}">RISK {label} · {risk:.2f}</span>'
+        cls, label = "high", "High"
+    return f'<span class="risk {cls}">{label} risk</span> ({risk:.2f})'
 
 
 def section(title: str, sub: str | None = None) -> None:
-    st.markdown(f'<div class="sec"><span class="dot"></span>{title}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="sec">{title}</div>', unsafe_allow_html=True)
     if sub:
         st.markdown(f'<div class="sub">{sub}</div>', unsafe_allow_html=True)
 
 
-def render_cards(items: list[dict]) -> None:
-    """items: dicts with lbl, val, optional cs (caption) and accent (bool)."""
-    html = ['<div class="cards">']
+def render_stats(items: list[dict]) -> None:
+    """items: dicts with k (label), v (value) and optional cs (caption)."""
+    html = ['<div class="stats">']
     for it in items:
-        ac = " accent" if it.get("accent") else ""
         cs = f'<div class="cs">{it["cs"]}</div>' if it.get("cs") else ""
         html.append(
-            f'<div class="card{ac}"><div class="lbl">{it["lbl"]}</div>'
-            f'<div class="val">{it["val"]}</div>{cs}</div>'
-        )
-    html.append("</div>")
-    st.markdown("".join(html), unsafe_allow_html=True)
-
-
-def render_prob_cards(items: list[tuple[str, float]]) -> None:
-    """items: (label, percent 0-100) with a progress bar fill."""
-    html = ['<div class="cards">']
-    for lbl, pct in items:
-        pct = max(0.0, min(100.0, pct))
-        html.append(
-            f'<div class="card"><div class="lbl">{lbl}</div>'
-            f'<div class="val">{pct:.0f}%</div>'
-            f'<div class="pbar"><span style="width:{pct:.0f}%"></span></div></div>'
+            f'<div class="stat"><div class="k">{it["k"]}</div>'
+            f'<div class="v">{it["v"]}</div>{cs}</div>'
         )
     html.append("</div>")
     st.markdown("".join(html), unsafe_allow_html=True)
 
 
 def style_fig(fig: go.Figure, height: int = 380) -> go.Figure:
-    """Apply the shared dark F1 chart styling."""
+    """Apply the shared, quiet chart styling."""
     fig.update_layout(
         template="plotly_dark",
         height=height,
-        margin=dict(l=12, r=12, t=28, b=12),
+        margin=dict(l=8, r=8, t=24, b=8),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Inter, sans-serif", color="#cfd3db", size=12),
+        font=dict(family="IBM Plex Sans, sans-serif", color=MUTED, size=12),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, bgcolor="rgba(0,0,0,0)"),
-        hoverlabel=dict(bgcolor="#1d2230", bordercolor="#2a2f3a", font_size=12),
+        hoverlabel=dict(bgcolor="#15181e", bordercolor="#242932", font_size=12),
     )
     fig.update_xaxes(gridcolor=GRID, zeroline=False)
     fig.update_yaxes(gridcolor=GRID, zeroline=False)
@@ -270,7 +239,7 @@ def finish_figure(positions) -> go.Figure:
     counts = pd.Series(positions).value_counts(normalize=True).sort_index()
     pos = [int(p) for p in counts.index]
     prob = [float(v) * 100 for v in counts.values]
-    colors = ["#e10600" if p <= 3 else "#39414f" for p in pos]
+    colors = [RED if p <= 3 else "#343a44" for p in pos]
     fig = go.Figure(
         go.Bar(
             x=[f"P{p}" for p in pos], y=prob, marker_color=colors,
@@ -289,15 +258,16 @@ def finish_figure(positions) -> go.Figure:
 st.markdown(APP_CSS, unsafe_allow_html=True)
 st.markdown(
     '<div class="hero">'
-    "<h1>STRATUM&#8209;F1 · Race Strategy</h1>"
-    "<p>Fit the tyre-degradation model, read the Strategy Cliff, and optimize the pit window.</p>"
-    '<span class="tag">Strategic Telemetry Reasoning for Formula 1</span>'
-    "</div>",
+    "<h1>STRATUM-F1</h1>"
+    "<p>Race-strategy decisions from the fitted tyre model, the Strategy Cliff "
+    "and the pit-window optimizer.</p>"
+    "</div>"
+    '<div class="hero-rule"></div>',
     unsafe_allow_html=True,
 )
 
-st.sidebar.markdown("### 🏎️ STRATUM-F1")
-st.sidebar.caption("Strategic Telemetry Reasoning for Formula 1")
+st.sidebar.markdown("#### STRATUM-F1")
+st.sidebar.caption("Strategic telemetry reasoning for Formula 1")
 st.sidebar.divider()
 
 year = st.sidebar.number_input("Season", min_value=2018, max_value=2025, value=2024)
@@ -308,16 +278,18 @@ max_stops = st.sidebar.radio("Max stops", options=[1, 2], index=1, horizontal=Tr
 st.sidebar.divider()
 run = st.sidebar.button("Run Analysis", type="primary", use_container_width=True)
 
-if not run:
+# Clicking any other button re-runs this page with `run` False, so remember that
+# this race was analysed. Changing a setting goes back to the start.
+analysed = (year, gp, driver, decision_lap, max_stops)
+if run:
+    st.session_state["analysed"] = analysed
+if st.session_state.get("analysed") != analysed:
     st.markdown(
-        '<div class="banner" style="border-color:var(--line); '
-        'background:linear-gradient(135deg, rgba(255,255,255,.04), transparent);">'
-        '<div class="eyebrow" style="color:var(--muted)">Getting started</div>'
-        '<div class="big" style="font-size:1.35rem">Set up a race in the sidebar</div>'
-        '<p style="color:var(--muted); margin:.3rem 0 0; font-size:.92rem; line-height:1.55;">'
-        "Choose the season, Grand Prix, driver and decision lap, then press "
-        "<b style='color:#f5f6f8'>Run Analysis</b>. STRATUM loads the telemetry, fits the "
-        "tyre-degradation model, and optimizes the pit window.</p>"
+        '<div class="empty">'
+        "<h2>Set up a race</h2>"
+        "<p>Choose the season, Grand Prix, driver and decision lap in the sidebar, "
+        "then run the analysis. STRATUM loads the telemetry, fits the tyre-degradation "
+        "model, and optimizes the pit window.</p>"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -350,28 +322,28 @@ if best is None:
     st.warning("No viable strategy found for this driver/lap (race may end soon).")
     st.stop()
 
-# ── Context strip ────────────────────────────────────────────
+# ── Context line ─────────────────────────────────────────────
 st.markdown(
-    '<div class="context">'
-    f'<span class="pill"><b>Driver</b>{driver}</span>'
-    f'<span class="pill"><b>Race</b>{year} {gp} GP</span>'
-    f'<span class="pill"><b>Decision lap</b>{int(decision_lap)} / {total_laps}</span>'
-    f'<span class="pill"><b>Max stops</b>{int(max_stops)}</span>'
+    '<div class="ctx">'
+    f'<span><span class="v">{year} {gp} Grand Prix</span></span>'
+    f'<span>Driver <span class="v">{driver}</span></span>'
+    f'<span>Lap <span class="v">{int(decision_lap)} / {total_laps}</span></span>'
+    f'<span>Max <span class="v">{int(max_stops)}</span> stops</span>'
     "</div>",
     unsafe_allow_html=True,
 )
 
-# ── Headline recommendation banner ───────────────────────────
-chips = "".join(compound_chip(c) for c in best.compounds)
+# ── Headline recommendation — the one bold moment ────────────
+swatches = "".join(compound_swatch(c) for c in best.compounds)
 st.markdown(
-    '<div class="banner">'
-    '<div class="eyebrow">Recommended strategy</div>'
-    f'<div class="big">{len(best.pit_laps)}-STOP</div>'
-    f"<div>{chips}</div>"
-    '<div class="row">'
-    f'<span>Pit lap(s): <b>{", ".join(map(str, best.pit_laps))}</b></span>'
-    f"<span>Projected finish: <b>P{best.expected_finish:.0f}</b></span>"
-    f"<span>{risk_badge(best.risk)}</span>"
+    '<div class="rec">'
+    '<div class="k">Recommended strategy</div>'
+    f'<div class="v">{len(best.pit_laps)}-stop</div>'
+    f'<div class="cmp">{swatches}</div>'
+    '<div class="meta">'
+    f'<span>Pit lap <span class="v2">{", ".join(map(str, best.pit_laps))}</span></span>'
+    f'<span>Projected finish <span class="v2">P{best.expected_finish:.0f}</span></span>'
+    f"<span>{risk_word(best.risk)}</span>"
     "</div></div>",
     unsafe_allow_html=True,
 )
@@ -385,14 +357,14 @@ dist = optimizer.simulate_finish_distribution(
 )
 section(
     "Monte-Carlo outlook",
-    f"Simulated finish <b>P{dist['mean_finish']:.1f}</b> "
+    f"Simulated finish P{dist['mean_finish']:.1f} "
     f"(likely range P{dist['p10']}–P{dist['p90']}) for the recommended strategy.",
 )
-render_prob_cards(
+render_stats(
     [
-        ("Win probability", dist["p_win"] * 100),
-        ("Podium probability", dist["p_podium"] * 100),
-        ("Points probability", dist["p_points"] * 100),
+        {"k": "Win", "v": f"{dist['p_win'] * 100:.0f}%"},
+        {"k": "Podium", "v": f"{dist['p_podium'] * 100:.0f}%"},
+        {"k": "Points", "v": f"{dist['p_points'] * 100:.0f}%"},
     ]
 )
 st.plotly_chart(finish_figure(dist["positions"]), use_container_width=True,
@@ -430,8 +402,8 @@ else:
 
 # ── The Strategy Cliff ───────────────────────────────────────
 section(
-    "The Strategy Cliff 📉",
-    "Cumulative lap-time penalty as tyres age. The steep upturn is the cliff — "
+    "The Strategy Cliff",
+    "Cumulative lap-time penalty as tyres age. The steep upturn is the cliff, "
     "where staying out stops paying off.",
 )
 compounds_present = [
@@ -447,7 +419,7 @@ with st.expander("Fitted tyre model parameters"):
     st.dataframe(tyre_model.summary(), use_container_width=True)
 
 # ── Optimizer projections ────────────────────────────────────
-section("Optimizer projections 🧮", "Top-ranked pit strategies for the chosen decision lap.")
+section("Optimizer projections", "Top-ranked pit strategies for the chosen decision lap.")
 tab1, tab2 = st.tabs(["1-Stop", "2-Stop"])
 with tab1:
     one_stop = optimal.get("1_stop", [])
@@ -463,7 +435,7 @@ with tab2:
         st.caption("No 2-stop strategies evaluated.")
 
 # ── Race briefing + live reasoning ───────────────────────────
-section("AI Strategist 🤖", "A grounded briefing of the data above, and the model's call.")
+section("AI strategist", "A grounded briefing of the data above, checked against the simulation before it's shown.")
 builder = StrategyPromptBuilder(race_state=enriched, tyre_model=tyre_model)
 prompt = builder.build_prompt(
     driver=driver,
@@ -479,10 +451,17 @@ with st.expander("View the race briefing sent to the model"):
 if st.button("Ask the AI Strategist", use_container_width=True, type="primary"):
     try:
         reasoner = get_reasoner()
-        # Stream the recommendation token-by-token as the model generates it.
-        st.write_stream(reasoner.stream_reason(prompt))
-        result = reasoner.last_result
-        if result and result.input_tokens is not None:
+        # Not streamed: nothing is shown until it's checked against the simulation.
+        with st.spinner("Asking the strategist, then checking the answer…"):
+            result = reasoner.reason(prompt)
+            check = check_answer(
+                result.text, sim_output(optimal, enriched, driver, int(decision_lap))
+            )
+        if check:
+            st.markdown(result.text)
+        else:
+            st.warning(withheld_message(check))
+        if result.input_tokens is not None:
             st.caption(
                 f"Model: {result.model} · {result.input_tokens} in / "
                 f"{result.output_tokens} out tokens"
